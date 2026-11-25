@@ -6,11 +6,15 @@ from pathlib import Path
 
 import pytest
 
+from datetime import date
+
 from ingest_portfolio import (
+    find_stale_conflicts,
     normalize_theme,
     parse_entry_date,
     parse_entry_price,
     parse_sheet,
+    sheet_as_of,
     validate,
 )
 
@@ -112,3 +116,45 @@ def test_validate_rejects_mostly_blank_parse():
         row["weight"] = None
     with pytest.raises(SystemExit):
         validate(rows)
+
+
+AS_OF = date(2026, 10, 14)
+
+
+def _trade(ticker, action, note, day):
+    return {"ticker": ticker, "action": action, "note": note, "trade_date": date(2026, 11, day)}
+
+
+def test_sheet_as_of_uses_newest_entry_including_continuation_rows():
+    rows = [{"date_of_entry": "10/14/26"}, {"date_of_entry": "7/28/26"}, {"date_of_entry": "#N/A"}, "junk"]
+    assert sheet_as_of(rows) == AS_OF
+    assert sheet_as_of([{"date_of_entry": ""}]) is None
+
+
+def test_stale_when_listed_ticker_closed_after_table():
+    trades = [_trade("SYN1", "BUY", "2% add", 1), _trade("SYN1", "SELL", "Closed", 2)]
+    assert find_stale_conflicts(["SYN1", "SYN2"], AS_OF, trades) == [
+        "SYN1 closed 2026-11-02 but still listed"
+    ]
+
+
+def test_stale_when_new_buy_missing_from_table():
+    trades = [_trade("NEW", "BUY", "7% Buy", 24)]
+    assert find_stale_conflicts(["SYN1"], AS_OF, trades) == ["NEW bought 2026-11-24 but not listed"]
+
+
+def test_fresh_table_has_no_conflicts():
+    trades = [
+        _trade("SYN1", "SELL", "Trim 3%", 1),
+        _trade("SYN2", "BUY", "1% add", 2),
+        _trade("GONE", "BUY", "1% buy", 3),
+        _trade("GONE", "SELL", "Close", 4),
+        _trade("SMH", "HEDGE", "25%", 5),
+    ]
+    assert find_stale_conflicts(["SYN1", "SYN2"], AS_OF, trades) == []
+
+
+def test_trades_on_or_before_table_date_are_ignored():
+    old = {"ticker": "OLD", "action": "BUY", "note": "2% buy", "trade_date": AS_OF}
+    assert find_stale_conflicts([], AS_OF, [old]) == []
+    assert find_stale_conflicts(["SYN1"], None, [_trade("X", "BUY", "1%", 1)]) == []

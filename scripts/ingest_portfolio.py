@@ -13,6 +13,12 @@ as held, while held positions previously claimed by an authoritative source
 but absent from the current table are closed. Trade-replay-born rows remain
 exempt because a new alert can legitimately precede its table appearance.
 
+Staleness guard: the fund updates the table by hand and sometimes stops for
+weeks. Before writing, the run compares the table against trades dated after
+the table's newest entry date. If a listed ticker has since been closed, or a
+ticker bought since is missing, the table is stale and the run writes nothing,
+leaving `positions` to the trade-poll piggyback until the table catches up.
+
 Run:
     python3 scripts/ingest_portfolio.py
     python3 scripts/ingest_portfolio.py --dry-run
@@ -32,6 +38,7 @@ from decimal import Decimal, InvalidOperation
 import psycopg
 
 from iof_api import IofApiError, api_get, load_dotenv_if_present, require_env, sign_in
+from ingest_trades import classify_trade_for_position
 
 SHEET_NAME = os.environ.get("IOF_PORTFOLIO_SHEET", "Advance-Portfolio")
 TICKER_TOKEN_RE = re.compile(r"[A-Z0-9.\-]+")
@@ -230,6 +237,68 @@ def validate(rows: list[dict], *, extra_weight: float = 0.0) -> None:
             sys.exit(f"ERROR: bad weight for {row['ticker']!r}: {row['weight']!r}")
 
 
+def sheet_as_of(rows: list[dict]) -> date | None:
+    """Newest entry date anywhere in the table, a lower bound on its freshness."""
+    dates = [
+        parse_entry_date(row.get("date_of_entry"))
+        for row in rows
+        if isinstance(row, dict)
+    ]
+    dates = [d for d in dates if d is not None]
+    return max(dates) if dates else None
+
+
+def find_stale_conflicts(
+    sheet_tickers: list[str], as_of: date | None, trades: list[dict]
+) -> list[str]:
+    """Trade-feed facts newer than the table that the table contradicts.
+
+    `trades` are rows dated after `as_of`, oldest first, with ticker, action,
+    note, and trade_date. A listed ticker whose latest trade closed it, or a
+    ticker bought since and still held but not listed, means the table is stale.
+    """
+    if as_of is None:
+        return []
+    latest: dict[str, tuple[str, date]] = {}
+    bought: set[str] = set()
+    for trade in trades:
+        if trade["trade_date"] <= as_of:
+            continue
+        classified = classify_trade_for_position(trade)
+        if classified is None:
+            continue
+        ticker = trade["ticker"]
+        latest[ticker] = (classified[0], trade["trade_date"])
+        if trade["action"] == "BUY":
+            bought.add(ticker)
+
+    listed = set(sheet_tickers)
+    conflicts = []
+    for ticker, (status, when) in sorted(latest.items()):
+        if status == "closed" and ticker in listed:
+            conflicts.append(f"{ticker} closed {when} but still listed")
+        elif status == "held" and ticker in bought and ticker not in listed:
+            conflicts.append(f"{ticker} bought {when} but not listed")
+    return conflicts
+
+
+def fetch_trades_after(conn: psycopg.Connection, as_of: date) -> list[dict]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT ticker, action, note, trade_date
+            FROM trades
+            WHERE trade_date > %s
+            ORDER BY trade_date, ingested_at, id
+            """,
+            (as_of,),
+        )
+        return [
+            {"ticker": t, "action": a, "note": n, "trade_date": d}
+            for t, a, n, d in cur.fetchall()
+        ]
+
+
 def upsert_positions(conn: psycopg.Connection, rows: list[dict]) -> int:
     src = f"portfolio_api:{date.today().isoformat()}"
     written = 0
@@ -369,6 +438,19 @@ def main() -> int:
                 )
 
         api_tickers = [row["ticker"] for row in rows]
+        as_of = sheet_as_of(sheet_rows)
+        conflicts = (
+            find_stale_conflicts(api_tickers, as_of, fetch_trades_after(conn, as_of))
+            if as_of
+            else []
+        )
+        if conflicts:
+            log(
+                f"::warning::portfolio table looks stale (newest entry {as_of}); "
+                f"skipping writes. {'; '.join(conflicts)}"
+            )
+            return 0
+
         if args.dry_run:
             would_close = close_missing_positions(conn, api_tickers, dry_run=True)
             if would_close:
